@@ -1,0 +1,436 @@
+-- Databricks notebook source
+-- MAGIC %md
+-- MAGIC # Exercício 3: Construir pipelines de dados com qualidade de dados
+-- MAGIC
+-- MAGIC ## Objetivos de aprendizagem
+-- MAGIC No final deste exercício, será capaz de:
+-- MAGIC - Criar um Lakeflow Spark Declarative Pipeline usando o multi-file editor
+-- MAGIC - Implementar arquitetura medallion (Bronze → Silver → Gold)
+-- MAGIC - Aplicar expectativas de qualidade de dados com tratamento de violações
+-- MAGIC - Processar dados incrementalmente com Auto Loader
+-- MAGIC - Monitorizar a execução do pipeline e ver resultados
+-- MAGIC
+-- MAGIC ## Duração: ~50 minutos
+-- MAGIC
+-- MAGIC ## Pré-requisitos
+-- MAGIC - Ter executado o notebook **setup/setup.py**
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## O que são Lakeflow Spark Declarative Pipelines?
+-- MAGIC
+-- MAGIC **Lakeflow Spark Declarative Pipelines** (anteriormente Delta Live Tables) é um framework declarativo para construir pipelines de dados fiáveis, mantíveis e testáveis.
+-- MAGIC
+-- MAGIC ### Características principais:
+-- MAGIC
+-- MAGIC - **Declarativo**: Defina *o que* quer, não *como* fazê-lo
+-- MAGIC - **Gestão automática de dependências**: O sistema determina a ordem de execução
+-- MAGIC - **Qualidade de dados integrada**: As expectativas aplicam qualidade de dados na ingestão
+-- MAGIC - **Processamento incremental**: Apenas processa dados novos automaticamente
+-- MAGIC - **Organização multi-folders**: Organize o código logicamente em vários folders
+-- MAGIC - **IDE integrada**: Ambiente de desenvolvimento completo com DAG, pré-visualizações e monitorização
+-- MAGIC
+-- MAGIC ### O Lakeflow Pipelines Editor:
+-- MAGIC
+-- MAGIC Ao contrário dos notebooks tradicionais, o **Lakeflow Pipelines Editor** oferece:
+-- MAGIC - Edição multi-folders com separadores
+-- MAGIC - Grafo do pipeline em tempo real (DAG)
+-- MAGIC - Pré-visualizações de dados inline
+-- MAGIC - Monitorização de desempenho integrada
+-- MAGIC - Execução seletiva (run file, run table, run pipeline)
+-- MAGIC
+-- MAGIC ### Nota sobre Compute:
+-- MAGIC
+-- MAGIC O Lakeflow Pipelines utiliza **serverless compute** dedicado. Ao contrário dos notebooks interativos:
+-- MAGIC - **Serverless**: O compute é alocado automaticamente, sem necessidade de configurar clusters
+-- MAGIC - **All-Purpose Cluster**: Usado para desenvolvimento interativo em notebooks (este notebook)
+-- MAGIC - **Job Cluster**: Usado para execução de pipelines em produção (criado automaticamente pelo pipeline)
+-- MAGIC
+-- MAGIC Em produção, os pipelines usam job clusters efémeros que arrancam, executam e terminam automaticamente.
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## A. Compreender a arquitetura do pipeline
+-- MAGIC
+-- MAGIC Neste exercício vamos construir um pipeline seguindo a **arquitetura medallion**:
+-- MAGIC
+-- MAGIC ```
+-- MAGIC ┌─────────────┐     ┌─────────────┐     ┌─────────────┐
+-- MAGIC │   BRONZE    │     │   SILVER    │     │    GOLD     │
+-- MAGIC │             │────▶│             │────▶│             │
+-- MAGIC │  Raw Data   │     │ Clean Data  │     │ Aggregated  │
+-- MAGIC └─────────────┘     └─────────────┘     └─────────────┘
+-- MAGIC ```
+-- MAGIC
+-- MAGIC ### O nosso pipeline:
+-- MAGIC
+-- MAGIC 1. **Bronze**: `bronze.orders`
+-- MAGIC    - Ingerir ficheiros JSON brutos do storage na cloud
+-- MAGIC    - Preservar todos os dados de origem
+-- MAGIC    - Adicionar metadados (tempo de processamento, ficheiros de origem)
+-- MAGIC
+-- MAGIC 2. **Silver**: `silver.orders_clean`
+-- MAGIC    - Analisar e validar tipos de dados
+-- MAGIC    - Aplicar expectativas de qualidade de dados
+-- MAGIC    - Selecionar colunas relevantes
+-- MAGIC
+-- MAGIC 3. **Gold**: `gold.order_summary`
+-- MAGIC    - Agregações ao nível do negócio
+-- MAGIC    - Resumos diários de pedidos
+-- MAGIC    - Pronto para análise e reporting
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## B. Criar o seu primeiro pipeline
+-- MAGIC
+-- MAGIC Vamos criar um pipeline usando o Lakeflow Pipelines Editor.
+-- MAGIC
+-- MAGIC ### Passo 1: Abrir o Pipeline Creator
+-- MAGIC
+-- MAGIC 1. Na **left sidebar**, clique em **New** (o botão azul no topo)
+-- MAGIC 2. Selecione **ETL pipeline**
+-- MAGIC
+-- MAGIC ### Passo 2: Configurar definições básicas
+-- MAGIC
+-- MAGIC 1. **Pipeline name**: `SDP Workshop - [seu-username]`
+-- MAGIC    - Exemplo: `SDP Workshop - john_doe`
+-- MAGIC
+-- MAGIC 2. **Default catalog**: O nome do seu catálogo
+-- MAGIC    - Foi criado pelo notebook de setup
+-- MAGIC    - Terá o formato `ipiranga_workshop_john_doe`
+-- MAGIC
+-- MAGIC 3. **Default schema**: `bronze`
+-- MAGIC
+-- MAGIC 4. **Creation option**: Selecione **"Add existing assets"**
+-- MAGIC    - Pipeline root folder: selecione a pasta **exercise_3**
+-- MAGIC    - Source code paths: selecione **transformations**
+-- MAGIC
+-- MAGIC 5. Clique em **Add**
+-- MAGIC
+-- MAGIC Deve ver agora o **Lakeflow Pipelines Editor** com:
+-- MAGIC - Navegador de assets do pipeline à esquerda
+-- MAGIC - Editor de código ao centro
+-- MAGIC - Grafo do pipeline vazio à direita
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## C. Explorar a interface do Pipeline Editor
+-- MAGIC
+-- MAGIC Antes de adicionar código, vamos entender a interface:
+-- MAGIC
+-- MAGIC ### Painel esquerdo: Pipeline Assets Browser
+-- MAGIC
+-- MAGIC - **Pipeline tab**: Mostra os ficheiros do seu projeto de pipeline
+-- MAGIC - **All files tab**: Acesso a todo o workspace
+-- MAGIC - **Settings icon**: Configuração do pipeline
+-- MAGIC - **Schedule icon**: Configurar execuções automáticas
+-- MAGIC - **Share icon**: Gerir permissões
+-- MAGIC
+-- MAGIC ### Painel central: Code Editor
+-- MAGIC
+-- MAGIC - Interface com separadores para vários ficheiros
+-- MAGIC - Realce de sintaxe para SQL e Python
+-- MAGIC - Controlos de execução na toolbar
+-- MAGIC
+-- MAGIC ### Painel direito: Pipeline Graph (DAG)
+-- MAGIC
+-- MAGIC - Representação visual do fluxo de dados
+-- MAGIC - Atualiza em tempo real durante a execução
+-- MAGIC - Clique nos nós para ver pré-visualização dos dados
+-- MAGIC
+-- MAGIC ### Painel inferior: Details & Monitoring
+-- MAGIC
+-- MAGIC - **Tables**: Lista de todas as tabelas com métricas
+-- MAGIC - **Performance**: Perfis de execução
+-- MAGIC - **Issues**: Erros e avisos
+-- MAGIC - **Event Log**: Eventos de execução detalhados
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## D. Configurar definições do pipeline
+-- MAGIC
+-- MAGIC Antes de executar, é preciso configurar o pipeline:
+-- MAGIC
+-- MAGIC ### Passo 1: Abrir Settings
+-- MAGIC
+-- MAGIC 1. Clique no ícone **Settings** na left sidebar
+-- MAGIC 2. O painel de definições abre à direita
+-- MAGIC
+-- MAGIC ### Passo 2: Rever definições gerais
+-- MAGIC
+-- MAGIC - **Pipeline name**: Deve corresponder ao que introduziu
+-- MAGIC - **Pipeline mode**: Deve ser **Triggered** (predefinido)
+-- MAGIC - **Run as**: A sua conta de utilizador
+-- MAGIC
+-- MAGIC ### Passo 3: Confirmar Default Location
+-- MAGIC
+-- MAGIC - **Default catalog**: Deve ser o seu catálogo (`ipiranga_workshop_...`)
+-- MAGIC - **Default schema**: Deve ser `bronze`
+-- MAGIC
+-- MAGIC ### Passo 4: Configurar Compute
+-- MAGIC
+-- MAGIC 1. Consulte a secção **Compute**
+-- MAGIC 2. Garanta que **Serverless** está selecionado (recomendado)
+-- MAGIC 3. Se não estiver disponível, o compute clássico funciona mas demora mais a começar
+-- MAGIC
+-- MAGIC ### Passo 5: Adicionar variável de configuração (IMPORTANTE)
+-- MAGIC
+-- MAGIC Isto é crítico — o código SQL referencia a variável `${source}`:
+-- MAGIC
+-- MAGIC 1. Na secção **Configuration**, clique em **Add configuration**
+-- MAGIC 2. **Key**: `source`
+-- MAGIC 3. **Value**: O caminho do volume do setup
+-- MAGIC    - Formato: `/Volumes/{seu-catálogo}/default/raw`
+-- MAGIC    - Exemplo: `/Volumes/ipiranga_workshop_john_doe/default/raw`
+-- MAGIC 4. Clique em **Save**
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## E. Compreender o código do pipeline de pedidos
+-- MAGIC
+-- MAGIC Navegue até ao pipeline tab > transformations e abra o ficheiro `orders_pipeline.sql`
+-- MAGIC
+-- MAGIC Vamos decompor o que o código faz:
+-- MAGIC
+-- MAGIC ### Camada Bronze — Ingestão de dados brutos
+-- MAGIC
+-- MAGIC ```sql
+-- MAGIC CREATE OR REFRESH STREAMING TABLE bronze.orders
+-- MAGIC   TBLPROPERTIES ("pipelines.reset.allowed" = false)
+-- MAGIC AS
+-- MAGIC SELECT *, current_timestamp() AS processing_time, ...
+-- MAGIC FROM STREAM read_files("${source}/orders", format => 'json');
+-- MAGIC ```
+-- MAGIC
+-- MAGIC **Conceitos-chave**:
+-- MAGIC - `CREATE OR REFRESH STREAMING TABLE`: Define uma tabela atualizada incrementalmente
+-- MAGIC - `STREAM read_files()`: Auto Loader — processa ficheiros novos incrementalmente
+-- MAGIC - `${source}`: Substituição de variável a partir da configuração do pipeline
+-- MAGIC - `pipelines.reset.allowed = false`: Evita refresh completo acidental
+-- MAGIC
+-- MAGIC ### Camada Silver — Dados limpos
+-- MAGIC
+-- MAGIC ```sql
+-- MAGIC CREATE OR REFRESH STREAMING TABLE silver.orders_clean
+-- MAGIC   (
+-- MAGIC     CONSTRAINT valid_order_id EXPECT (order_id IS NOT NULL) ON VIOLATION FAIL UPDATE,
+-- MAGIC     CONSTRAINT valid_timestamp EXPECT (order_timestamp > "2020-01-01")
+-- MAGIC   )
+-- MAGIC AS SELECT ... FROM STREAM bronze.orders;
+-- MAGIC ```
+-- MAGIC
+-- MAGIC **Conceitos-chave**:
+-- MAGIC - **Expectations**: Regras de qualidade de dados
+-- MAGIC - `ON VIOLATION FAIL UPDATE`: Interrompe o pipeline se a restrição falhar
+-- MAGIC - `FROM STREAM`: Lê incrementalmente da tabela bronze
+-- MAGIC
+-- MAGIC ### Camada Gold — Lógica de negócio
+-- MAGIC
+-- MAGIC ```sql
+-- MAGIC CREATE OR REFRESH MATERIALIZED VIEW gold.orders_summary
+-- MAGIC AS SELECT date(order_timestamp) AS order_date, count(*) AS total_daily_orders
+-- MAGIC FROM silver.orders_clean
+-- MAGIC GROUP BY date(order_timestamp);
+-- MAGIC ```
+-- MAGIC
+-- MAGIC **Conceitos-chave**:
+-- MAGIC - `MATERIALIZED VIEW`: Resultados de query persistidos
+-- MAGIC - Sem palavra-chave `STREAM`: Lê todos os dados da origem
+-- MAGIC - Refresh incremental otimizado automaticamente quando possível
+
+-- COMMAND ----------
+
+-- TODO: Abra o ficheiro transformations/orders_pipeline.sql e identifique:
+-- 1. Que função é usada para ingestão incremental (Auto Loader)?
+-- 2. Que acontece quando uma expectativa é violada com ON VIOLATION FAIL UPDATE?
+-- 3. Qual a diferença entre STREAMING TABLE e MATERIALIZED VIEW?
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## F. Validar o pipeline (Dry Run)
+-- MAGIC
+-- MAGIC Antes de executar o pipeline, vamos validá-lo:
+-- MAGIC
+-- MAGIC ### Passo 1: Executar um Dry Run
+-- MAGIC
+-- MAGIC 1. Na **toolbar** no topo, clique em **Dry run**
+-- MAGIC 2. Aguarde 1-2 minutos até a validação terminar
+-- MAGIC 3. Observe o painel esquerdo — mostrará o modo "DRY RUN"
+-- MAGIC
+-- MAGIC ### Passo 2: Rever os resultados
+-- MAGIC
+-- MAGIC 1. **Pipeline Graph**: Deve mostrar 3 nós: `orders` → `orders_clean` → `order_summary`
+-- MAGIC 2. **Tables Panel**: Lista as 3 tabelas com estado "Validated"
+-- MAGIC 3. **Issues Panel**: Deve estar vazio (sem erros)
+-- MAGIC
+-- MAGIC ### Resolução de erros:
+-- MAGIC
+-- MAGIC - **"Variable 'source' not found"** → Verifique Settings → Configuration
+-- MAGIC - **"Schema not found"** → Confirme que o setup executou com sucesso
+-- MAGIC - **"Permission denied"** → Verifique privilégios CREATE no catálogo
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## G. Executar uma tabela de cada vez
+-- MAGIC
+-- MAGIC A nova IDE facilita a construção e teste iterativo:
+-- MAGIC
+-- MAGIC 1. Clique no botão `dataset actions` no canto esquerdo de `CREATE OR REFRESH STREAMING TABLE bronze.orders`
+-- MAGIC 2. Selecione **Run table**
+-- MAGIC 3. No Pipeline Graph verá apenas a Orders Streaming Table a ser executada
+-- MAGIC
+-- MAGIC Após conclusão, deve ver:
+-- MAGIC - **orders** (bronze): 174 linhas
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## H. Executar o pipeline completo
+-- MAGIC
+-- MAGIC ### Passo 1: Iniciar o pipeline
+-- MAGIC
+-- MAGIC 1. Na **toolbar**, clique em **Run pipeline**
+-- MAGIC 2. O pipeline começará a executar
+-- MAGIC
+-- MAGIC ### Passo 2: Acompanhar a execução (2-3 minutos)
+-- MAGIC
+-- MAGIC Observe o **Pipeline Graph**:
+-- MAGIC 1. **Starting**: Os nós aparecem cinzentos/azuis
+-- MAGIC 2. **Running**: Os nós ficam amarelos com um spinner
+-- MAGIC 3. **Complete**: Os nós ficam verdes com checkmarks
+-- MAGIC 4. **Row counts**: Números aparecem nas arestas
+-- MAGIC
+-- MAGIC ### Passo 3: Resultados esperados
+-- MAGIC
+-- MAGIC - **orders** (bronze): 174 linhas
+-- MAGIC - **orders_clean** (silver): 174 linhas (todos os dados passaram na validação)
+-- MAGIC - **order_summary** (gold): ~30 linhas (agregado por data)
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## I. Explorar os resultados
+-- MAGIC
+-- MAGIC ### Passo 1: Examinar qualidade de dados
+-- MAGIC
+-- MAGIC 1. Clique no node **orders_clean**
+-- MAGIC 2. Procure a coluna **Expectations** nas **Tables Metrics**
+-- MAGIC 3. Deve ver:
+-- MAGIC    - **valid_order_id**: 174 cumpridas (0 violações)
+-- MAGIC    - **valid_timestamp**: 174 cumpridas (0 violações)
+-- MAGIC    - **valid_customer_id**: 174 cumpridas (0 violações)
+-- MAGIC
+-- MAGIC ### Passo 2: Rever desempenho
+-- MAGIC
+-- MAGIC 1. Clique no separador **Performance** no painel inferior
+-- MAGIC 2. Reveja: Duração total, tempo por tabela, utilização de recursos
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## J. Processamento incremental
+-- MAGIC
+-- MAGIC Um dos benefícios dos Lakeflow Pipelines é o **processamento incremental automático**.
+-- MAGIC
+-- MAGIC ### Executar o pipeline novamente
+-- MAGIC
+-- MAGIC 1. Clique em **Run pipeline** novamente
+-- MAGIC 2. Resultado: **0 linhas novas** — a execução é muito mais rápida
+-- MAGIC
+-- MAGIC **Porquê?** O Auto Loader regista que ficheiros já foram processados e ignora-os!
+-- MAGIC
+-- MAGIC ### Adicionar dados novos
+
+-- COMMAND ----------
+
+-- MAGIC %py
+-- MAGIC import sys, os, re
+-- MAGIC
+-- MAGIC # Determinar raiz do pipeline automaticamente
+-- MAGIC pipeline_root = os.path.dirname(os.getcwd())
+-- MAGIC sys.path.append(pipeline_root)
+-- MAGIC
+-- MAGIC from utilities.utils import add_orders_file
+-- MAGIC
+-- MAGIC current_user = spark.sql("SELECT current_user()").collect()[0][0]
+-- MAGIC username = current_user.split("@")[0]
+-- MAGIC clean_username = re.sub(r'[^a-z0-9]', '_', username.lower())
+-- MAGIC
+-- MAGIC working_dir = f'/Volumes/ipiranga_workshop_{clean_username}/default/raw'
+-- MAGIC
+-- MAGIC result = add_orders_file(spark, working_dir, file_number=1, num_orders=25)
+-- MAGIC print(result)
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ### Executar o pipeline com dados novos
+-- MAGIC
+-- MAGIC 1. Volte ao **pipeline editor tab**
+-- MAGIC 2. Clique em **Run pipeline** novamente
+-- MAGIC 3. Verifique:
+-- MAGIC    - **+25 linhas** processadas em bronze e silver
+-- MAGIC    - Camada gold recalculada eficientemente
+-- MAGIC    - Apenas o ficheiro NOVO (01.json) foi lido
+-- MAGIC
+-- MAGIC **Isto é processamento incremental!**
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## K. Consultar as tabelas do pipeline
+
+-- COMMAND ----------
+
+-- MAGIC %py
+-- MAGIC import re
+-- MAGIC current_user = spark.sql("SELECT current_user()").collect()[0][0]
+-- MAGIC username = current_user.split("@")[0]
+-- MAGIC clean_username = re.sub(r'[^a-z0-9]', '_', username.lower())
+-- MAGIC catalog_name = f"ipiranga_workshop_{clean_username}"
+-- MAGIC spark.sql(f"USE CATALOG {catalog_name}")
+-- MAGIC print(f"A usar catálogo: {catalog_name}")
+
+-- COMMAND ----------
+
+-- TODO: Consulte a tabela bronze.orders (LIMIT 10)
+
+-- COMMAND ----------
+
+-- TODO: Consulte order_id, order_timestamp, customer_id da tabela silver.orders_clean
+-- Ordene por order_timestamp DESC, LIMIT 10
+
+-- COMMAND ----------
+
+-- TODO: Consulte gold.order_summary ordenado por order_date
+
+-- COMMAND ----------
+
+-- TODO: Verifique as contagens totais de todas as 3 tabelas usando UNION ALL
+
+-- COMMAND ----------
+
+-- MAGIC %md
+-- MAGIC ## L. Pontos-chave — Exercício 3
+-- MAGIC
+-- MAGIC - **Lakeflow Spark Declarative Pipelines** fornecem um framework declarativo para ETL
+-- MAGIC - **Multi-file editor** oferece uma experiência tipo IDE com monitorização integrada
+-- MAGIC - **Streaming tables** tratam o processamento incremental automaticamente
+-- MAGIC - **Materialized views** fornecem agregações e joins eficientes
+-- MAGIC - **Data quality expectations** aplicam padrões no momento da ingestão
+-- MAGIC - **Auto Loader** (`read_files`) simplifica a ingestão de ficheiros com checkpointing
+-- MAGIC - **Arquitetura medallion** organiza os dados em camadas Bronze → Silver → Gold
+-- MAGIC
+-- MAGIC ## O que vem a seguir?
+-- MAGIC
+-- MAGIC No **Exercício 4**, vai construir sobre estes conceitos para adicionar:
+-- MAGIC - Change Data Capture (CDC) com AUTO CDC INTO
+-- MAGIC - Agendamento para produção com Lakeflow Jobs
